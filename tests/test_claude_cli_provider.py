@@ -80,6 +80,7 @@ def test_argv_disables_tools_and_settings():
     assert argv[argv.index("--input-format") + 1] == "stream-json"
     assert argv[argv.index("--tools") + 1] == ""
     assert argv[argv.index("--setting-sources") + 1] == ""
+    assert "--strict-mcp-config" in argv and "--mcp-config" not in argv
     assert "--no-session-persistence" in argv
     assert argv[argv.index("--system-prompt") + 1] == "SYS"
 
@@ -114,12 +115,26 @@ def test_missing_binary_raises(tmp_path):
         _collect(ClaudeCLIProvider("m", str(tmp_path / "nope")), [Message("user", "x")])
 
 
-def test_api_key_is_not_passed_to_child(tmp_path, monkeypatch):
+def test_keys_and_tokens_are_not_passed_to_child(tmp_path, monkeypatch):
     from freefall.providers.claude_cli import _child_env
 
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "secret-value")
-    assert "ANTHROPIC_API_KEY" not in _child_env()
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY"):
+        monkeypatch.setenv(name, "secret-value")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    env = _child_env(sys.executable)
+    assert not {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY"} & env.keys()
+    assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path)
     assert os.environ["ANTHROPIC_API_KEY"] == "secret-value"
+
+
+def test_binary_lookup_uses_the_trusted_finder(monkeypatch):
+    from freefall import accounts
+    from freefall.providers import claude_cli
+
+    seen = []
+    monkeypatch.setattr(accounts, "find", lambda cli: seen.append(cli.binary) or "/trusted/claude")
+    assert claude_cli.find_binary() == "/trusted/claude"
+    assert seen == ["claude"]
 
 
 def test_claude_cli_needs_no_key_in_the_brain():

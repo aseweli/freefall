@@ -1,8 +1,11 @@
 """Claude Code CLI as a provider: `claude-cli:<model>`, e.g. `claude-cli:claude-haiku-5-5`.
 
 Runs the user's own installed `claude` binary in print mode with its existing
-login (no API key). The binary gets no tools, no settings files, no slash
-commands and no session saved. The request goes in on stdin as one
+login (no API key). The binary gets no tools, no settings files, no MCP
+servers, no slash commands and no session saved. It is found and run the same
+way as the Codex CLI (providers/chatgpt.py): only a trusted executable from the
+usual install folders or absolute PATH folders, with a trimmed environment (no
+API keys) and the home folder as working folder. The request goes in on stdin as one
 `stream-json` user message: screen frames as base64 image blocks, then the
 conversation as text. Text deltas come back from `--output-format stream-json
 --include-partial-messages`.
@@ -15,22 +18,21 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 from pathlib import Path
 from typing import AsyncIterator, Sequence
 
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 DEFAULT_SYSTEM = "You are Freefall's planner. Follow the instructions in the conversation exactly."
-_FALLBACK_BIN = Path.home() / ".local" / "bin" / "claude"
 _LINE_LIMIT = 8 * 1024 * 1024  # the init line alone can be several KB
 
 
 def find_binary() -> str | None:
-    found = shutil.which("claude")
-    if found:
-        return found
-    return str(_FALLBACK_BIN) if _FALLBACK_BIN.exists() else None
+    """A trusted `claude`, found as `freefall doctor` finds it (accounts.find)."""
+    from .. import accounts
+
+    cli = next(c for c in accounts.CLIS if c.id == "claude")
+    return accounts.find(cli)
 
 
 def build_argv(binary: str, model: str, system: str) -> list[str]:
@@ -51,6 +53,7 @@ def build_argv(binary: str, model: str, system: str) -> list[str]:
         "--disable-slash-commands",
         "--setting-sources",
         "",
+        "--strict-mcp-config",
         "--system-prompt",
         system,
     ]
@@ -78,11 +81,16 @@ def build_input(messages: list[Message], images: Sequence[Frame]) -> tuple[str, 
     return system, (json.dumps(line) + "\n").encode("utf-8")
 
 
-def _child_env() -> dict[str, str]:
-    # Use the CLI's own login. An API key in the environment would take priority
-    # and bill the Console account instead, so it is removed for this child only.
-    env = dict(os.environ)
-    env.pop("ANTHROPIC_API_KEY", None)
+def _child_env(binary: str) -> dict[str, str]:
+    """The Codex CLI's trimmed environment: no API keys or tokens (an Anthropic
+    key would take priority over the login and bill the Console account), PATH
+    of trusted folders only. CLAUDE_CONFIG_DIR is kept: it says where the CLI
+    keeps its own login, and is never a key."""
+    from . import chatgpt
+
+    env = chatgpt.child_env(binary)
+    if "CLAUDE_CONFIG_DIR" in os.environ:
+        env["CLAUDE_CONFIG_DIR"] = os.environ["CLAUDE_CONFIG_DIR"]
     return env
 
 
@@ -115,7 +123,8 @@ class ClaudeCLIProvider:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=_child_env(),
+                env=_child_env(binary),
+                cwd=str(Path.home()),
                 limit=_LINE_LIMIT,
             )
         except OSError as exc:
@@ -156,7 +165,8 @@ class ClaudeCLIProvider:
         finally:
             if proc.returncode is None:
                 try:
-                    await asyncio.wait_for(proc.wait(), 2)
+                    async with asyncio.timeout(2):  # not wait_for: tests/test_no_wait_for.py
+                        await proc.wait()
                 except asyncio.TimeoutError:
                     proc.kill()  # slow to exit after its answer (or the brain stopped reading)
                     await proc.wait()
